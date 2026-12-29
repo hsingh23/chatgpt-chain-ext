@@ -21,28 +21,18 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
   if (info.menuItemId === 'show-progress') {
     // Call open() synchronously after setOptions to preserve the user gesture
     chrome.sidePanel.setOptions({ tabId: tab.id, path: 'sidepanel.html' });
-    try {
-      chrome.sidePanel.open({ tabId: tab.id });
-    } catch (err) {
+    chrome.sidePanel.open({ tabId: tab.id }).catch((err) => {
       console.error('Failed to open side panel:', err);
-    }
-    try {
-      chrome.tabs.sendMessage(tab.id, { action: 'showProgress' });
-    } catch (_) {
-      // Ignore missing receivers
-    }
+    });
+    // Rejects when the tab has no content script
+    chrome.tabs.sendMessage(tab.id, { action: 'showProgress' }).catch(() => {});
   } else if (info.menuItemId === 'open-side-panel') {
     chrome.sidePanel.setOptions({ tabId: tab.id, path: 'sidepanel.html' });
-    try {
-      chrome.sidePanel.open({ tabId: tab.id });
-    } catch (err) {
+    chrome.sidePanel.open({ tabId: tab.id }).catch((err) => {
       console.error('Failed to open side panel:', err);
-    }
+    });
   } else if (info.menuItemId === 'toggle-pip') {
-    try {
-      chrome.tabs.sendMessage(tab.id, { action: 'togglePip' });
-    } catch (_) {
-      // Ignore missing receivers
-    }
+    // Rejects when the tab has no content script
+    chrome.tabs.sendMessage(tab.id, { action: 'togglePip' }).catch(() => {});
   }
 });
