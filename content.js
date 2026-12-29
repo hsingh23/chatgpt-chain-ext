@@ -21,13 +21,15 @@ let imageCommandCounter = 0;
 let isCommandExecuting = false; // Track if a command is currently being executed
 let isWaitingForResponse = false; // Track if we're waiting for ChatGPT response
 let isImageThrottleActive = false; // Track if image throttle is currently active
-let imageThrottleStartTime = 0; // When the image throttle started
 let imageThrottleEndTime = 0; // When the image throttle will end
+let chainRun = 0; // Bumped on stop, so whatever a stopped chain still has pending gives up
+let finishSleep = null; // Ends the current sleep early; null when not sleeping
+let sleepMessageText = ""; // Message of the current sleep
+let quickWaitMs = 0; // Inserted waits, served before the next command
 
 // --- State Persistence Variables ---
 let currentChatId = null; // Current chat ID extracted from URL
 let chatStates = {}; // Store state per chat ID
-let lastSubmittedPrompt = null; // Store the last prompt for retry functionality
 
 // --- DOM Elements for UI ---
 let sleepIndicatorElement = null;
@@ -94,6 +96,31 @@ function loadConfig() {
 }
 
 // --- UI Creation and Management ---
+
+function escapeHtml(text) {
+  return text.replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
+}
+
+function saveControlPanelPosition(position) {
+  config.controlPanelPosition = position;
+  // Merge into what is stored now: this tab may not have seen the latest settings
+  chrome.storage.sync.get("extensionSettings", (data) => {
+    if (chrome.runtime.lastError) {
+      console.error(
+        "Failed to save control panel position:",
+        chrome.runtime.lastError
+      );
+      return;
+    }
+    chrome.storage.sync.set({
+      extensionSettings: {
+        ...C_DEFAULT_SETTINGS,
+        ...data.extensionSettings,
+        controlPanelPosition: position,
+      },
+    });
+  });
+}
 
 function createSleepIndicator() {
   if (!config.enableSleepIndicator) return;
@@ -268,26 +295,10 @@ function createControlPanel() {
 
   document.addEventListener("mouseup", () => {
     if (isDragging) {
-      // Save position to config
-      const newPosition = {
+      saveControlPanelPosition({
         x: parseInt(controlPanelElement.style.left),
         y: parseInt(controlPanelElement.style.top),
-      };
-      config.controlPanelPosition = newPosition;
-      // Save to storage
-      chrome.storage.sync.set(
-        {
-          extensionSettings: { ...config },
-        },
-        (result) => {
-          if (chrome.runtime.lastError) {
-            console.error(
-              "Failed to save control panel position:",
-              chrome.runtime.lastError
-            );
-          }
-        }
-      );
+      });
 
       isDragging = false;
     }
@@ -463,8 +474,7 @@ function ensureControlPanelInView() {
   if (newLeft !== rect.left || newTop !== rect.top) {
     controlPanelElement.style.left = `${newLeft}px`;
     controlPanelElement.style.top = `${newTop}px`;
-    config.controlPanelPosition = { x: newLeft, y: newTop };
-    chrome.storage.sync.set({ extensionSettings: { ...config } });
+    saveControlPanelPosition({ x: newLeft, y: newTop });
   }
 }
 
@@ -482,56 +492,11 @@ function destroyControlPanel() {
   }
 }
 
-// Insert a quick wait at the current position
-async function insertQuickWait(durationMs) {
+// Queue a wait before the next command
+function insertQuickWait(durationMs) {
   if (!isChainRunning) return;
-
-  console.log(`Inserting ${durationMs}ms wait at current position`);
-
-  // If we're currently executing a command or waiting for response, show a message
-  if (isCommandExecuting || isWaitingForResponse) {
-    console.log(
-      "Command in progress, quick wait will be inserted after current command completes"
-    );
-    showSleepIndicator(
-      `Quick wait (${durationMs / 1000}s) queued after current command`,
-      2000
-    );
-
-    // Store the pending wait to be applied after current command
-    setTimeout(async () => {
-      if (isChainRunning && !isCommandExecuting && !isWaitingForResponse) {
-        const waitMsg = `Quick wait (${durationMs / 1000}s)`;
-        const wasAlreadyPaused = isPaused;
-
-        if (!isPaused) {
-          await pauseSequence();
-        }
-
-        await sleep(durationMs, waitMsg);
-
-        if (!wasAlreadyPaused && isPaused) {
-          await resumeSequence();
-        }
-      }
-    }, 500); // Check again in 500ms
-    return;
-  }
-
-  // Apply the wait immediately
-  const waitMsg = `Quick wait (${durationMs / 1000}s)`;
-  const wasAlreadyPaused = isPaused;
-
-  if (!isPaused) {
-    await pauseSequence();
-  }
-
-  await sleep(durationMs, waitMsg);
-
-  if (!wasAlreadyPaused && isPaused) {
-    // Auto-resume if we paused it ourselves
-    await resumeSequence();
-  }
+  quickWaitMs += durationMs;
+  updateControlPanel();
 }
 
 // Skip the current image throttle
@@ -540,13 +505,8 @@ function skipImageThrottle() {
     console.log("Skipping image throttle");
     isImageThrottleActive = false;
     imageThrottleEndTime = 0;
-    hideSleepIndicator();
     updateControlPanel();
-
-    // If we're not paused, continue processing
-    if (!isPaused && !isCommandExecuting && !isWaitingForResponse) {
-      processNextCommand();
-    }
+    if (finishSleep) finishSleep();
   }
 }
 
@@ -573,6 +533,10 @@ function updateControlPanel() {
   } else if (isChainRunning) {
     statusText += " • ▶️ Running";
     statusColor = "#28a745";
+  }
+
+  if (quickWaitMs > 0) {
+    statusText += ` • ⏱️ ${quickWaitMs / 1000}s wait queued`;
   }
 
   progressStatusElement.innerHTML = `<span style="color: ${statusColor}; font-weight: bold;">${statusText}</span>`;
@@ -616,7 +580,7 @@ function updateControlPanel() {
       const displayText =
         isPauseCommand && cleanCmd.trim() === ""
           ? `${actualIndex}. [PAUSE COMMAND]`
-          : `${actualIndex}. ${cleanCmd.substring(0, 40)}${
+          : `${actualIndex}. ${escapeHtml(cleanCmd.substring(0, 40))}${
               cleanCmd.length > 40 ? "..." : ""
             }`;
       li.innerHTML = `<span style="color: #28a745;">✅</span> <span style="text-decoration: line-through; color: #6c757d;">${displayText}</span>`;
@@ -654,7 +618,7 @@ function updateControlPanel() {
       const displayText =
         isPauseCommand && cleanCmd.trim() === ""
           ? `${currentCommandIndex + 1}. [PAUSE COMMAND]`
-          : `${currentCommandIndex + 1}. ${cleanCmd.substring(0, 50)}${
+          : `${currentCommandIndex + 1}. ${escapeHtml(cleanCmd.substring(0, 50))}${
               cleanCmd.length > 50 ? "..." : ""
             }`;
 
@@ -684,7 +648,7 @@ function updateControlPanel() {
       const displayText =
         isPauseCommand && cleanCmd.trim() === ""
           ? `${actualIndex}. [PAUSE COMMAND]`
-          : `${actualIndex}. ${cleanCmd.substring(0, 45)}${
+          : `${actualIndex}. ${escapeHtml(cleanCmd.substring(0, 45))}${
               cleanCmd.length > 45 ? "..." : ""
             }`;
 
@@ -705,7 +669,7 @@ function updateControlPanel() {
         const shorterDisplayText =
           isPauseCommand && cleanCmd.trim() === ""
             ? `${actualIndex}. [PAUSE COMMAND]`
-            : `${actualIndex}. ${cleanCmd.substring(0, 35)}${
+            : `${actualIndex}. ${escapeHtml(cleanCmd.substring(0, 35))}${
                 cleanCmd.length > 35 ? "..." : ""
               }`;
         li.innerHTML = `<span style="color: #6c757d;">⏸</span> <span style="color: #6c757d;">${shorterDisplayText}</span>`;
@@ -795,27 +759,22 @@ function updateControlPanel() {
 
 // --- Core Logic ---
 
+// Resolves when the time is up, or earlier when the wait is skipped or the chain
+// is stopped. Pausing doesn't extend it; callers check isPaused afterwards.
 async function sleep(durationMs, sleepMessage) {
   if (durationMs <= 0) return;
   console.log(`Sleeping for ${durationMs}ms: ${sleepMessage}`);
+  sleepMessageText = sleepMessage;
   showSleepIndicator(sleepMessage, durationMs);
 
-  // This promise structure allows the sleep to be "interrupted" by isPaused
-  // because processNextCommand will not proceed if isPaused is true.
-  // The actual waiting happens via setTimeout.
   return new Promise((resolve) => {
-    let waitTimeout = setTimeout(() => {
-      // If paused, the main loop will handle it. This timeout just finishes.
-      if (!isPaused) {
-        // Only resolve if not paused.
-        hideSleepIndicator();
-        resolve();
-      }
-      // If paused, the resolution will effectively be delayed until resumed and sleep completes.
-    }, durationMs);
-
-    // If paused during sleep, the sleepIndicator handles the visual pause.
-    // The main processNextCommand loop will re-evaluate when resumed.
+    const timeout = setTimeout(() => finishSleep(), durationMs);
+    finishSleep = () => {
+      clearTimeout(timeout);
+      finishSleep = null;
+      hideSleepIndicator();
+      resolve();
+    };
   });
 }
 
@@ -842,13 +801,16 @@ async function submitPrompt(prompt) {
   textarea.dispatchEvent(new Event("input", { bubbles: true }));
   textarea.dispatchEvent(new Event("change", { bubbles: true })); // Good practice
 
-  // Store the last submitted prompt for retry functionality
-  lastSubmittedPrompt = prompt;
-
+  const run = chainRun;
   return new Promise((resolve, reject) => {
     let attempts = 0;
     const maxAttempts = 1500; // Wait up to 5 minutes (1500 * 200ms)
     const tryClick = setInterval(async () => {
+      if (run !== chainRun) {
+        clearInterval(tryClick);
+        reject(new Error("Chain stopped before the prompt was sent"));
+        return;
+      }
       if (isPaused) {
         // Don't attempt to click if paused
         console.log("Submit attempt paused.");
@@ -952,25 +914,32 @@ async function submitPrompt(prompt) {
 }
 
 
+// Resolves once the response is complete and the chain isn't paused, or the chain was stopped
+function waitForResponse(run) {
+  return new Promise((resolve) => {
+    const checkInterval = setInterval(() => {
+      if (run === chainRun) {
+        if (isPaused) {
+          updateControlPanel();
+          return;
+        }
+        if (!isResponseComplete()) return;
+      }
+      clearInterval(checkInterval);
+      resolve();
+    }, 100);
+  });
+}
+
 async function processNextCommand() {
   if (isPaused) {
     console.log("Sequence is paused. Waiting for resume...");
     updateControlPanel(); // Reflect paused state
-    if (
-      sleepIndicatorElement &&
-      sleepIndicatorElement.style.display === "block"
-    ) {
-      // If a sleep was active, ensure its countdown reflects pause
-      showSleepIndicator(
-        sleepIndicatorMessageElement.textContent.replace("💤", "").trim(),
-        sleepEndTime - Date.now()
-      );
-    }
     return;
   }
 
-  // If we're already executing a command or waiting for response, don't start another
-  if (isCommandExecuting || isWaitingForResponse) {
+  // Only one loop may drive the chain
+  if (isCommandExecuting || isWaitingForResponse || finishSleep) {
     console.log("Command already in progress, skipping duplicate execution");
     return;
   }
@@ -981,175 +950,96 @@ async function processNextCommand() {
     return;
   }
 
+  const run = chainRun;
+
+  while (quickWaitMs > 0) {
+    const waitMs = quickWaitMs;
+    quickWaitMs = 0;
+    updateControlPanel();
+    await sleep(waitMs, `Quick wait (${waitMs / 1000}s)`);
+    if (run !== chainRun || isPaused) return;
+  }
+
   updateControlPanel();
   const rawPrompt = currentChain[currentCommandIndex];
   const { command, explicitDelayMs, isPauseCommand } = parseCommand(rawPrompt);
 
-  // Handle pause command
-  if (isPauseCommand) {
-    console.log(`Pause command encountered at step ${currentCommandIndex + 1}`);
+  // A bare "$wait 30s$" or "$pause$" step has nothing to submit
+  if (command) {
+    console.log(
+      `Executing command ${
+        currentCommandIndex + 1
+      }/${totalCommandsInSequence}: "${command.substring(0, 50)}..."`
+    );
 
-    // If there's a command text with the pause, execute it first
-    if (command.trim().length > 0) {
-      console.log(
-        `Executing command before pause: "${command.substring(0, 50)}..."`
-      );
-
-      isCommandExecuting = true;
-
-      try {
-        await submitPrompt(command);
-        isCommandExecuting = false;
-        isWaitingForResponse = true;
-
-        // Wait for ChatGPT response
-        await new Promise((resolve) => {
-          const checkInterval = setInterval(async () => {
-            if (isPaused) {
-              console.log("Paused while waiting for ChatGPT response.");
-              updateControlPanel();
-              return;
-            }
-            if (isResponseComplete()) {
-              clearInterval(checkInterval);
-              isWaitingForResponse = false;
-              console.log(
-                `ChatGPT response complete for: "${command.substring(
-                  0,
-                  50
-                )}..."`
-              );
-              resolve();
-            }
-          }, 100);
-        });
-      } catch (error) {
-        console.error(
-          "Error submitting prompt before pause, sequence stopped:",
-          error
-        );
-        isCommandExecuting = false;
-        isWaitingForResponse = false;
-        return;
-      }
+    isCommandExecuting = true;
+    try {
+      await submitPrompt(command);
+    } catch (error) {
+      // The sequence was stopped, by the user or by submitPrompt on failure
+      console.error("Prompt not submitted, sequence stopped:", error);
+      return;
     }
-    // Move to next command index after executing the command (if any)
-    currentCommandIndex++;
+    if (run !== chainRun) return;
+    isCommandExecuting = false;
+    isWaitingForResponse = true;
+    await waitForResponse(run);
+    if (run !== chainRun) return;
+    isWaitingForResponse = false;
+    console.log(
+      `ChatGPT response complete for: "${command.substring(0, 50)}..."`
+    );
+  }
 
-    // Now pause the sequence
+  // Increment after execution and before the delays for *this* command
+  currentCommandIndex++;
+
+  if (isPauseCommand) {
     isPaused = true;
     console.log("Sequence automatically paused due to $pause$ command.");
-    saveChatState(); // Save state after pause command
+    saveChatState();
     updateControlPanel();
-
     return; // Stop execution here until manually resumed
   }
 
-  console.log(
-    `Executing command ${
-      currentCommandIndex + 1
-    }/${totalCommandsInSequence}: "${command.substring(0, 50)}..."`
-  );
+  saveChatState();
+  updateControlPanel(); // Reflect that one more command is done
 
-  isCommandExecuting = true; // Mark command as executing
+  // 1. Image Generation Throttling
+  if (command.toLowerCase().includes("create image")) {
+    imageCommandCounter++;
+    console.log(`Image command count: ${imageCommandCounter}`);
+    if (imageCommandCounter % config.imageThrottleCount === 0) {
+      isImageThrottleActive = true;
+      imageThrottleEndTime = Date.now() + config.imageThrottleDelayMs;
+      updateControlPanel(); // Show image throttle controls
 
-  try {
-    await submitPrompt(command);
-    isCommandExecuting = false; // Command submitted successfully
-    isWaitingForResponse = true; // Now waiting for response
-  } catch (error) {
-    console.error("Error submitting prompt, sequence stopped:", error);
-    isCommandExecuting = false;
-    isWaitingForResponse = false;
-    // stopSequence() is called within submitPrompt on failure
-    return;
+      await sleep(
+        config.imageThrottleDelayMs,
+        `Image generation throttle (${config.imageThrottleDelayMs / 1000}s pause)`
+      );
+      if (run !== chainRun) return;
+
+      isImageThrottleActive = false;
+      imageThrottleEndTime = 0;
+      updateControlPanel(); // Hide image throttle controls
+      if (isPaused) return;
+    }
   }
 
-  // Wait for ChatGPT to complete its response
-  await new Promise((resolve) => {
-    const checkInterval = setInterval(async () => {
-      if (isPaused) {
-        console.log("Paused while waiting for ChatGPT response.");
-        // Don't clear interval; it will resume checking when unpaused.
-        // Update UI to show it's waiting but paused.
-        updateControlPanel();
-        return;
-      }
-      if (isResponseComplete()) {
-        clearInterval(checkInterval);
-        isWaitingForResponse = false; // Response received
-        console.log(
-          `ChatGPT response complete for: "${command.substring(0, 50)}..."`
-        ); // Increment command index *after* successful execution and before delays for *this* command
-        currentCommandIndex++;
-        saveChatState(); // Save state after command completion
-        updateControlPanel(); // Reflect that one more command is done
-        // 1. Image Generation Throttling
-        if (command.toLowerCase().includes("create image")) {
-          imageCommandCounter++;
-          console.log(`Image command count: ${imageCommandCounter}`);
-          if (
-            imageCommandCounter > 0 &&
-            imageCommandCounter % config.imageThrottleCount === 0
-          ) {
-            // Set image throttle state
-            isImageThrottleActive = true;
-            imageThrottleStartTime = Date.now();
-            imageThrottleEndTime =
-              imageThrottleStartTime + config.imageThrottleDelayMs;
-
-            const throttleMsg = `Image generation throttle (${
-              config.imageThrottleDelayMs / 1000
-            }s pause)`;
-
-            updateControlPanel(); // Show image throttle controls
-
-            await sleep(config.imageThrottleDelayMs, throttleMsg);
-
-            // Clear image throttle state after sleep completes
-            isImageThrottleActive = false;
-            imageThrottleEndTime = 0;
-            updateControlPanel(); // Hide image throttle controls
-
-            if (isPaused) {
-              resolve();
-              return;
-            } // Check pause after sleep
-          }
-        }
-
-        // 2. Handle Inter-Command Delay (Explicit or Default)
-        // This delay applies *after* the current command (and its potential throttle)
-        // and *before* the next one, IF there is a next one.
-        if (currentCommandIndex < totalCommandsInSequence) {
-          let delayToApplyMs =
-            explicitDelayMs > 0 ? explicitDelayMs : config.defaultDelayMs;
-          if (delayToApplyMs > 0) {
-            const delayMsg = `Delaying for ${delayToApplyMs / 1000}s`;
-            await sleep(
-              delayToApplyMs,
-              delayMsg + (explicitDelayMs > 0 ? " (explicit)" : " (default)")
-            );
-            if (isPaused) {
-              resolve();
-              return;
-            } // Check pause after sleep
-          }
-        } else {
-          console.log("Last command in sequence processed.");
-        }
-        resolve();
-      }
-    }, 100);
-  });
-
-  if (isPaused) {
-    // Final check before looping
-    console.log("Sequence paused before processing next command.");
-    updateControlPanel();
-    return;
+  // 2. Inter-Command Delay (Explicit or Default), only if there is a next command
+  if (currentCommandIndex < totalCommandsInSequence) {
+    const delayToApplyMs =
+      explicitDelayMs > 0 ? explicitDelayMs : config.defaultDelayMs;
+    await sleep(
+      delayToApplyMs,
+      `Delaying for ${delayToApplyMs / 1000}s` +
+        (explicitDelayMs > 0 ? " (explicit)" : " (default)")
+    );
+    if (run !== chainRun) return;
   }
-  processNextCommand(); // Recursively call for the next command
+
+  processNextCommand(); // Returns at once if paused
 }
 
 // --- Control Functions ---
@@ -1158,13 +1048,8 @@ async function pauseSequence() {
     isPaused = true;
     console.log("Sequence paused.");
     saveChatState(); // Save state when paused
-    if (sleepCountdownInterval) {
-      // If a sleep was active, ensure its visual countdown pauses
-      // The showSleepIndicator logic will handle the text update
-      showSleepIndicator(
-        sleepIndicatorMessageElement.textContent.replace("💤", "").trim(),
-        sleepEndTime - Date.now()
-      );
+    if (finishSleep) {
+      showSleepIndicator(sleepMessageText, sleepEndTime - Date.now());
     }
     updateControlPanel();
   }
@@ -1177,38 +1062,10 @@ async function resumeSequence() {
     saveChatState(); // Save state when resumed
     updateControlPanel();
 
-    // Check if there's an active image throttle that needs to be honored
-    if (isImageThrottleActive) {
-      const remainingTime = Math.max(0, imageThrottleEndTime - Date.now());
-      if (remainingTime > 0) {
-        console.log(
-          `Resuming with ${remainingTime}ms remaining on image throttle`
-        );
-        const throttleMsg = `Image throttle resuming (${Math.ceil(
-          remainingTime / 1000
-        )}s remaining)`;
-        await sleep(remainingTime, throttleMsg);
-
-        // Clear throttle state after completion
-        isImageThrottleActive = false;
-        imageThrottleEndTime = 0;
-        updateControlPanel();
-
-        // Check if paused again during the throttle wait
-        if (isPaused) {
-          return;
-        }
-      } else {
-        // Throttle time has already passed, clear the state
-        isImageThrottleActive = false;
-        imageThrottleEndTime = 0;
-        updateControlPanel();
-      }
-    }
-
-    // If a sleep was active, its visual countdown will resume via its own interval logic.
-    // Only kick off the processing loop if we're not already waiting for a response
-    if (!isWaitingForResponse && !isCommandExecuting && !isPaused) {
+    if (finishSleep) {
+      // The loop is still inside its wait and carries on when that ends
+      showSleepIndicator(sleepMessageText, sleepEndTime - Date.now());
+    } else if (!isWaitingForResponse && !isCommandExecuting) {
       processNextCommand();
     }
   }
@@ -1222,21 +1079,11 @@ async function stopSequence() {
   isWaitingForResponse = false; // Reset waiting state
   isImageThrottleActive = false; // Clear image throttle state
   imageThrottleEndTime = 0;
-  // Preserve chain state for potential resume
-  if (currentChatId) {
-    const state = {
-      chain: currentChain,
-      isRunning: false,
-      isPaused: false,
-      currentIndex: currentCommandIndex,
-      totalCommands: totalCommandsInSequence,
-      imageCounter: imageCommandCounter,
-      timestamp: Date.now(),
-    };
-    chatStates[currentChatId] = state;
-    localStorage.setItem("chatgpt-chain-states", JSON.stringify(chatStates));
-    console.log(`Saved stop state for chat ${currentChatId}:`, state);
-  }
+  saveChatState();
+
+  chainRun++;
+  quickWaitMs = 0;
+  if (finishSleep) finishSleep();
 
   currentChain = null;
 
@@ -1311,8 +1158,9 @@ function getSubmittedPrompts() {
   return Array.from(userMessages).map((msg) => msg.textContent.trim());
 }
 
-// Find the current position in chain based on submitted prompts
-function findChainPosition(chain, submittedPrompts) {
+// Find the current position in chain based on submitted prompts. savedIndex
+// settles which one it is when the same command appears several times.
+function findChainPosition(chain, submittedPrompts, savedIndex) {
   if (!chain || !submittedPrompts || submittedPrompts.length === 0) {
     return 0;
   }
@@ -1321,23 +1169,19 @@ function findChainPosition(chain, submittedPrompts) {
   for (let i = submittedPrompts.length - 1; i >= 0; i--) {
     const submittedPrompt = submittedPrompts[i];
 
-    // Check each command in the chain to see if it matches
-    for (let j = 0; j < chain.length; j++) {
-      const { command } = parseCommand(chain[j]);
-
-      // Check if the submitted prompt matches this command (allowing for minor differences)
-      if (
-        command.trim() &&
-        submittedPrompt.includes(command.trim().substring(0, 50))
-      ) {
-        console.log(
-          `Found matching command at position ${j}: "${command.substring(
-            0,
-            50
-          )}..."`
-        );
-        return j + 1; // Return the next position to execute
+    // Positions after each command that matches (allowing for minor differences)
+    const positions = [];
+    chain.forEach((rawCommand, j) => {
+      const { command } = parseCommand(rawCommand);
+      if (command && submittedPrompt.includes(command.substring(0, 50))) {
+        positions.push(j + 1);
       }
+    });
+    if (positions.length > 0) {
+      return (
+        positions.find((position) => position >= savedIndex) ||
+        positions[positions.length - 1]
+      );
     }
   }
 
@@ -1346,6 +1190,7 @@ function findChainPosition(chain, submittedPrompts) {
 
 // Restore state for current chat if available
 function restoreStateIfAvailable() {
+  if (isChainRunning) return; // Started while attemptRestoreState was still polling
   currentChatId = getCurrentChatId();
   if (!currentChatId) return;
 
@@ -1362,7 +1207,11 @@ function restoreStateIfAvailable() {
 
   // Get submitted prompts to verify current position
   const submittedPrompts = getSubmittedPrompts();
-  const actualPosition = findChainPosition(state.chain, submittedPrompts);
+  const actualPosition = findChainPosition(
+    state.chain,
+    submittedPrompts,
+    state.currentIndex
+  );
 
   // Only restore if we haven't completed the chain
   if (actualPosition < state.chain.length) {
@@ -1549,39 +1398,6 @@ setInterval(() => {
 }, 1000);
 
 console.log("ChatGPT Chain Extension content script v2 loaded.");
-
-// Retry the last submitted prompt (useful for error recovery)
-async function retryLastPrompt() {
-  if (!lastSubmittedPrompt) {
-    console.log("No prompt to retry");
-    return;
-  }
-
-  console.log(
-    "Retrying last prompt:",
-    lastSubmittedPrompt.substring(0, 50) + "..."
-  );
-
-  // Look for retry button first
-  const retryButton = document.querySelector(
-    siteAdapter.retryButtonSelector
-  );
-  if (retryButton) {
-    retryButton.click();
-    console.log("Clicked retry button");
-
-    // Wait a moment for the page to reset
-    await new Promise((resolve) => setTimeout(resolve, 1000));
-  }
-
-  // Submit the last prompt again
-  try {
-    await submitPrompt(lastSubmittedPrompt);
-  } catch (error) {
-    console.error("Failed to retry last prompt:", error);
-    throw error;
-  }
-}
 
 // --- Picture-in-Picture Support ---
 function savePipWindowState() {

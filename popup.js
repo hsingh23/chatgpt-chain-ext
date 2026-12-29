@@ -39,65 +39,14 @@ document.addEventListener("DOMContentLoaded", function () {
     }, 3000);
   }
 
-  // Parse command to extract special syntax (pause, wait/sleep commands)
-  function parseCommand(promptText) {
-    // Check for pause command first
-    const pauseRegex = /\$pause\$/i;
-    if (pauseRegex.test(promptText)) {
-      const command = promptText.replace(pauseRegex, "").trim();
-      return {
-        command,
-        isPauseCommand: true,
-        delayMs: 0,
-        isDelayCommand: false,
-      };
-    }
+  function escapeHtml(text) {
+    return text.replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
+  }
 
-    // Check for new wait syntax: $wait 30s$ or $wait 2m$
-    const waitTagRegex = /\$wait\s*(\d+)([sm])\$/i;
-    let delayMs = 0;
-    let command = promptText;
-    const waitMatch = promptText.match(waitTagRegex);
-
-    if (waitMatch) {
-      const duration = parseInt(waitMatch[1]);
-      const unit = waitMatch[2].toLowerCase();
-      if (unit === "s") {
-        delayMs = duration * 1000;
-      } else if (unit === "m") {
-        delayMs = duration * 60 * 1000;
-      }
-      command = promptText.replace(waitTagRegex, "").trim();
-      return { command, isPauseCommand: false, delayMs, isDelayCommand: true };
-    } else {
-      // Legacy support for old sleep syntax: $sleep30s$
-      const sleepTagRegex = /\$sleep\s*(\d+)([sm])\$/i;
-      const sleepMatch = promptText.match(sleepTagRegex);
-
-      if (sleepMatch) {
-        const duration = parseInt(sleepMatch[1]);
-        const unit = sleepMatch[2].toLowerCase();
-        if (unit === "s") {
-          delayMs = duration * 1000;
-        } else if (unit === "m") {
-          delayMs = duration * 60 * 1000;
-        }
-        command = promptText.replace(sleepTagRegex, "").trim();
-        return {
-          command,
-          isPauseCommand: false,
-          delayMs,
-          isDelayCommand: true,
-        };
-      }
-    }
-
-    return {
-      command,
-      isPauseCommand: false,
-      delayMs: 0,
-      isDelayCommand: false,
-    };
+  // 0 is a valid value, so only fall back when the field isn't a number
+  function numberOr(value, fallback) {
+    const number = parseFloat(value);
+    return Number.isNaN(number) ? fallback : number;
   }
 
   // Run migration first, then load data
@@ -133,52 +82,59 @@ document.addEventListener("DOMContentLoaded", function () {
     const newSettings = {
       separator: separatorInput.value || defaultSettings.separator, // Also save separator with general settings
       defaultDelayMs: Math.round(
-        (parseFloat(defaultDelayMsInput.value) || 5) * 1000
+        numberOr(defaultDelayMsInput.value, 5) * 1000
       ), // Convert seconds to ms, round to avoid floating point issues
       imageThrottleCount:
         parseInt(imageThrottleCountInput.value) ||
         defaultSettings.imageThrottleCount,
       imageThrottleDelayMs: Math.round(
-        (parseFloat(imageThrottleDelayMsInput.value) || 2) * 60000
+        numberOr(imageThrottleDelayMsInput.value, 2) * 60000
       ), // Convert minutes to ms, round to avoid floating point issues
       enableSleepIndicator: enableSleepIndicatorCheckbox.checked,
       enableFloatingProgress: enableFloatingProgressCheckbox.checked,
     };
-    chrome.storage.sync.set({ extensionSettings: newSettings }, function () {
-      if (chrome.runtime.lastError) {
-        console.error("Failed to save settings:", chrome.runtime.lastError);
-        showStatus(
-          "Failed to save settings: " + chrome.runtime.lastError.message,
-          true
-        );
-        return;
-      }
-
-      showStatus("Settings saved successfully!");
-      // Notify content script about config changes
-      chrome.tabs.query({ active: true, currentWindow: true }, function (tabs) {
-        if (tabs[0] && tabs[0].id) {
-          chrome.tabs.sendMessage(
-            tabs[0].id,
-            {
-              action: "updateConfig",
-              newConfig: newSettings,
-            },
-            (response) => {
-              if (chrome.runtime.lastError) {
-                console.warn(
-                  "Could not send config update to content script:",
-                  chrome.runtime.lastError.message
-                );
-              } else if (response && response.status) {
-                console.log(
-                  "Config update response from content script:",
-                  response.status
-                );
-              }
-            }
+    chrome.storage.sync.get(["extensionSettings"], function (stored) {
+      // Keep what this form doesn't show, like the control panel's position
+      const extensionSettings = {
+        ...stored.extensionSettings,
+        ...newSettings,
+      };
+      chrome.storage.sync.set({ extensionSettings }, function () {
+        if (chrome.runtime.lastError) {
+          console.error("Failed to save settings:", chrome.runtime.lastError);
+          showStatus(
+            "Failed to save settings: " + chrome.runtime.lastError.message,
+            true
           );
+          return;
         }
+
+        showStatus("Settings saved successfully!");
+        // Notify content script about config changes
+        chrome.tabs.query({ active: true, currentWindow: true }, function (tabs) {
+          if (tabs[0] && tabs[0].id) {
+            chrome.tabs.sendMessage(
+              tabs[0].id,
+              {
+                action: "updateConfig",
+                newConfig: newSettings,
+              },
+              (response) => {
+                if (chrome.runtime.lastError) {
+                  console.warn(
+                    "Could not send config update to content script:",
+                    chrome.runtime.lastError.message
+                  );
+                } else if (response && response.status) {
+                  console.log(
+                    "Config update response from content script:",
+                    response.status
+                  );
+                }
+              }
+            );
+          }
+        });
       });
     });
   });
@@ -297,11 +253,11 @@ document.addEventListener("DOMContentLoaded", function () {
                   : parsedCmd.command;
               shortCmd += " + PAUSE";
             }
-          } else if (parsedCmd.isDelayCommand) {
+          } else if (parsedCmd.explicitDelayMs > 0) {
             const delayText =
-              parsedCmd.delayMs >= 60000
-                ? `${Math.round(parsedCmd.delayMs / 60000)}m`
-                : `${Math.round(parsedCmd.delayMs / 1000)}s`;
+              parsedCmd.explicitDelayMs >= 60000
+                ? `${Math.round(parsedCmd.explicitDelayMs / 60000)}m`
+                : `${Math.round(parsedCmd.explicitDelayMs / 1000)}s`;
             statusIcon = "⏱️ ";
             statusText = `WAIT ${delayText}`;
             borderColor = "#6f42c1";
@@ -322,9 +278,7 @@ document.addEventListener("DOMContentLoaded", function () {
                         ? `<div style="color: ${borderColor}; font-size: 11px; font-weight: bold; margin-bottom: 4px;">${statusText}</div>`
                         : ""
                     }
-                    <span style="color: #333;">${shortCmd
-                      .replace(/</g, "&lt;")
-                      .replace(/>/g, "&gt;")}</span>
+                    <span style="color: #333;">${escapeHtml(shortCmd)}</span>
                 </div>`;
         })
         .join("");
@@ -363,14 +317,14 @@ document.addEventListener("DOMContentLoaded", function () {
                                               ) + "..."
                                             : parsedCmd.command;
                                       }
-                                    } else if (parsedCmd.isDelayCommand) {
+                                    } else if (parsedCmd.explicitDelayMs > 0) {
                                       const delayText =
-                                        parsedCmd.delayMs >= 60000
+                                        parsedCmd.explicitDelayMs >= 60000
                                           ? `${Math.round(
-                                              parsedCmd.delayMs / 60000
+                                              parsedCmd.explicitDelayMs / 60000
                                             )}m`
                                           : `${Math.round(
-                                              parsedCmd.delayMs / 1000
+                                              parsedCmd.explicitDelayMs / 1000
                                             )}s`;
                                       prefix = `⏱️ `;
                                       if (parsedCmd.command.trim() === "") {
@@ -388,25 +342,20 @@ document.addEventListener("DOMContentLoaded", function () {
 
                                     return `<option value="${cmdIdx}">Step ${
                                       cmdIdx + 1
-                                    }: ${prefix}${shortCmd
-                                      .replace(/</g, "&lt;")
-                                      .replace(/>/g, "&gt;")}</option>`;
+                                    }: ${prefix}${escapeHtml(shortCmd)}</option>`;
                                   })
                                   .join("")}
                             </select>
                         </div>
                         <div style="display: flex; gap: 5px;">
-                            <button class="use-prompt" data-prompt="${prompt.replace(
-                              /"/g,
-                              "&quot;"
-                            )}" data-index="${index}">Play Chain</button>
+                            <button class="use-prompt" data-prompt="${escapeHtml(prompt)}" data-index="${index}">Play Chain</button>
                             <button class="edit-prompt secondary" data-index="${index}">Edit</button>
                             <button class="delete-prompt danger" data-index="${index}">Delete</button>
                         </div>
                     </div>
                 </div>
                 <div class="edit-mode" style="display: none;">
-                    <textarea class="edit-textarea">${prompt}</textarea>
+                    <textarea class="edit-textarea">${escapeHtml(prompt)}</textarea>
                     <div class="button-group">
                         <button class="save-edit" data-index="${index}">Save</button>
                         <button class="cancel-edit secondary">Cancel</button>
@@ -770,7 +719,7 @@ document.addEventListener("DOMContentLoaded", function () {
         chrome.scripting.executeScript(
           {
             target: { tabId: tabId },
-            files: ["content.js"],
+            files: ["siteAdapters.js", "parseCommand.js", "content.js"],
           },
           () => {
             if (chrome.runtime.lastError) {
